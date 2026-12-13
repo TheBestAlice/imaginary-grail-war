@@ -1,0 +1,15 @@
+{
+  "version": "e186e220a4",
+  "schemaVersion": "1.0.0",
+  "built": "2026-12-13T04:31:08.191Z",
+  "servants": 300,
+  "cities": 28,
+  "achievements": 52,
+  "files": [
+    "index.html",
+    "ui.css",
+    "ui.js",
+    "core.js",
+    "data.js"
+  ]
+}
