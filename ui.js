@@ -774,6 +774,8 @@
     useCloakTonight: false,
     spendToday: false,       // 白天「花钱办事」开关（资财与健康接入 Z1），做完一次行动就关掉
     combatDrawer: null,      // null | np | seal | method
+    turnReport: null,        // 当回合实际变化，跨抽屉保留，只播一次
+    chapterKey: '',
     selectedCombatItem: '',
     selectedTransform: '均衡',
     selectedWishId: '',
@@ -783,7 +785,8 @@
     summonFxMemo: null,      // 召唤揭晓的开场演出已经播过的那一次召唤（只看界面，不进存档）
     endFxMemo: null,         // 终幕页的开场演出已经播过的那一世
     combatStartSnap: null,   // 这一场交锋开打前的快照，打完时算整场的增减（只看界面，不进存档）
-    scrollToMain: false,     // 收起结果卡后，把下一步的主面板滚到眼前
+    feedbackTime: null,      // 读完结果再翻日历
+    viewKey: '',             // 切场时复位滚动，同屏操作保持位置
     modal: null,             // null | { type, ... }
     toasts: [],
     newGameDraft: {
@@ -830,6 +833,7 @@
       relicNames: (st.relics || []).map(r => r.名),
       charRoles: Object.keys(st.characters || {}),
       trust: st.war ? st.war.trust : 0,
+      intel: (st.war?.enemies || []).map(e => ({ id: e.id, value: e.intelToEnemy || 0 })),
       servantHp: st.war ? st.war.servantHp : 0,
       territory: st.war ? st.war.territory : 0,
       exposure: st.war ? st.war.exposure : 0,
@@ -857,6 +861,16 @@
     if (after.servantHp !== before.servantHp) pushNum('从者体力', after.servantHp - before.servantHp, false);
     if (after.territory !== before.territory) pushNum('阵地', after.territory - before.territory, false);
     if (after.exposure !== before.exposure) pushNum('暴露', after.exposure - before.exposure, true);
+    for (const intel of after.intel) {
+      const old = before.intel.find(e => e.id === intel.id);
+      if (old && old.value < intel.value) {
+        const target = App.state.war.enemies.find(e => e.id === intel.id);
+        const info = getEnemyDisplay(target);
+        const levelUp = info.intelLv > Core.getIntelLevel(old.value);
+        const clue = info.showClass ? info.servantName : info.masterLabel;
+        out.push({text: `${enemyCode(target)} · 情报 ${old.value} → ${intel.value}${levelUp ? ' · ' + clue : ''}`, cls: 'info'});
+      }
+    }
 
     if (after.route && after.route !== before.route) {
       out.push({ text: `路线：${after.route}`, cls: 'info' });
@@ -1056,6 +1070,10 @@
     }
 
     App.state = Core.createGame(opts);
+    App.mobileSidebarOpen = false;
+    App.combatHitMemo = null;
+    App.turnReport = null;
+    App.combatStartSnap = null;
     App.screen = 'play';
     App.subScreen = 'birth_reveal';
     App.warViewTab = 'action';
@@ -1081,6 +1099,8 @@
   function continueCurrentLife() {
     if (!App.state) return;
     App.screen = 'play';
+    App.warViewTab = 'action';
+    App.mobileSidebarOpen = false;
     App.subScreen = null;
     App.pendingFeedback = null;
     App.combatDrawer = null;
@@ -1301,7 +1321,22 @@
       payload.transformMode = App.selectedTransform;
     }
 
+    const foe = c0.isBoss ? c0.bossObj : st.war.enemies.find(e => e.id === c0.enemyId);
+    const hp = st.war.servantHp, enemyHp = foe?.servantHp, seals = st.master.commandSeals;
+    const casts = c0.playerNpCount || 0;
     Core.combatTurn(st, payload, DATA);
+    // 只读已经结算的体力和消耗。被打断的宝具、没有消耗的令咒不会凭按键播出。
+    const hpChange = (name, delta) => delta ? `${name} ${delta > 0 ? '+' : ''}${delta}` : '';
+    const cast = (c0.playerNpCount || 0) > casts ? st.servant.宝具?.[payload.npIndex || 0]?.名 : '';
+    const spent = st.master.commandSeals < seals && payload.sealUse;
+    const next = st.combat;
+    App.turnReport = {
+      intro: true,
+      title: cast || (spent ? `令咒 · ${spent}` : ''),
+      seal: !!spent,
+      switched: next && (next.enemyId !== c0.enemyId || !!next.isBoss !== !!c0.isBoss),
+      changes: [hpChange('我方', st.war.servantHp - hp), hpChange('敌方', foe?.servantHp - enemyHp)].filter(Boolean),
+    };
     App.combatDrawer = null;
     App.selectedCombatItem = '';
 
@@ -1315,8 +1350,10 @@
         App.combatStartSnap = null;
         App.pendingFeedback = warFeedback(st, c0.isFinalNight ? '终夜决战落幕' : `第 ${prevDay} 天 · ${tod0}的交锋落幕`, st.logs.slice(prevLogLen), deltas,
           ls => ls.filter(l => l.type === 'combat' || l.type === 'combat_np').pop());
+        if (App.pendingFeedback) App.pendingFeedback.turn = App.turnReport;
       }
     }
+    if (st.step !== 'combat' && !(App.turnReport.title && ['ending_choice', 'ended'].includes(st.step))) App.turnReport = null;
     updateCollapseVisual();
     render();
   }
@@ -1337,6 +1374,7 @@
       ? (App.selectedWishId || (st.currentEvent && st.currentEvent.wishes[0] && st.currentEvent.wishes[0].id))
       : undefined;
     Core.chooseEnding(st, choice, wishId, DATA);
+    App.turnReport = null;
     settleFinishedLife();
     updateCollapseVisual();
     render();
@@ -1347,6 +1385,7 @@
     Core.abandonGame(App.state);
     App.modal = null;
     App.pendingFeedback = null;
+    App.turnReport = null;
     App.subScreen = null;
     settleFinishedLife();
     updateCollapseVisual();
@@ -1470,6 +1509,18 @@
     return !!(svt && Array.isArray(svt.机制) && svt.机制.some(m => m.键 === key));
   }
 
+  function enemyCode(enemy) {
+    const i = App.state.war.enemies.findIndex(e => e.id === enemy.id);
+    return i < 0 ? '敌方' : `阵营 ${String.fromCharCode(65 + i)}`;
+  }
+
+  // 打探日志的旧格式在照面时也拼上了职阶。只在界面隐藏，正式揭露看情报变化条。
+  function visibleLogText(l, text = l.text || '') {
+    if (l.action !== '打探' || l.type !== 'war_day') return text;
+    return text.replace(/关于([A-Za-z ]+)组的线索/g, (match, cls) =>
+      Object.keys(CLASS_COLORS).some(k => k.toLowerCase() === cls.toLowerCase()) ? '关于对方的线索' : match);
+  }
+
   function getEnemyDisplay(enemy) {
     const lv = Core.getIntelLevel(enemy.intelToEnemy || 0);
     const isBoss = enemy.id === 'boss-black-mud';
@@ -1487,7 +1538,7 @@
     }
     return {
       intelLv: lv,
-      servantName: lv >= 3 ? (enemy.servant.显示名 || enemy.servant.名) : (lv >= 2 ? enemy.servant.职阶 : (lv >= 1 ? '身份未明从者' : '未知敌组')),
+      servantName: lv >= 3 ? (enemy.servant.显示名 || enemy.servant.名) : (lv >= 2 ? enemy.servant.职阶 : enemyCode(enemy)),
       servantClass: lv >= 2 ? enemy.servant.职阶 : '未知',
       masterLabel: lv >= 2 || enemy.nameRevealed ? enemy.masterName : (lv >= 1 ? enemy.appearance : '行踪未知'),
       showPortrait: lv >= 3,
@@ -1511,40 +1562,131 @@
   }
 
   // ==================== 渲染器：顶栏 ====================
+  // 引擎已在等待下一次决定，结果页仍停留在刚才的年岁和时段。
+  function sceneTime(st) {
+    if (App.pendingFeedback && App.warViewTab === 'action' && App.feedbackTime) return App.feedbackTime;
+    const age = st.step === 'life_policy' ? Math.max(st.master.age, { 少年: 13, 青年: 18 }[st.lifeStage] || 0) : st.master.age;
+    return { day: st.war?.day, timeOfDay: st.war?.timeOfDay, age, stage: st.lifeStage, phase: st.phase, source: st.currentEvent?.source };
+  }
+
   function renderTopbar() {
-    const st = App.state;
-    let subtitle = IS_TAVERN ? `赫利俄斯观测台 · 御主 ${(CTX.master && CTX.master.name) || ''}` : '独立灵子观测模式';
-    if (App.screen === 'play' && st) {
-      const stageTxt = st.war
-        ? `第 ${st.war.day} 天 · ${st.war.timeOfDay}`
-        : (st.phase === 'summon' ? '令咒与召唤' : (st.phase === 'ended' ? '终幕' : `${st.lifeStage} · ${st.master.age}岁`));
-      subtitle = `第 ${st.lifeNumber} 世 · ${st.city ? st.city.名 : ''} · ${stageTxt}`;
+    const st = App.screen === 'play' ? App.state : null;
+    const playing = st && st.step !== 'ended';
+    const fight = playing && st.step === 'combat' && !App.pendingFeedback && App.warViewTab === 'action';
+    let title = '虚数圣杯战争';
+    let subtitle = IS_TAVERN ? `赫利俄斯观测台 · 御主 ${CTX.master?.name || ''}` : '独立灵子观测模式';
+    if (st) {
+      const t = sceneTime(st);
+      const label = !playing ? '终幕' : App.subScreen === 'summon_reveal' ? '召唤初见' : t.day ? `第 ${t.day} 天 · ${t.timeOfDay}`
+        : t.phase === 'summon' ? '令咒与召唤' : `${t.stage} · ${t.age}岁`;
+      title = `${st.city?.名 || '虚数圣杯战争'} · ${label}`;
+      subtitle = fight ? `存活 ${1 + st.war.enemies.filter(e => e.alive).length} 组 · 信赖 ${st.war.trust}`
+        : `第 ${st.lifeNumber} 世 · ${st.master.name} · ${routeLabel(st.master)}`;
     }
 
-    const actions = [];
-    if (App.screen === 'play') {
-      actions.push(`<button type="button" class="bw-btn bw-btn-sm bw-btn-ghost" data-act="go-lobby">大厅</button>`);
-      if (st && st.step !== 'ended') {
-        actions.push(`<button type="button" class="bw-btn bw-btn-sm bw-btn-danger-ghost" data-act="open-abandon">放弃此世</button>`);
-      }
-    }
-    if (IS_TAVERN) {
-      actions.push(`<button type="button" class="bw-btn bw-btn-sm bw-btn-cyan" data-act="close-host">返回赫利俄斯</button>`);
-    }
-
-    return `<header class="bw-topbar">
+    return `<header class="bw-topbar${playing ? ' in-life' : ''}">
       <div class="bw-brand">
         <div class="bw-brand-mark" aria-hidden="true">${pxIcon('grail')}</div>
         <div style="min-width:0">
-          <div class="bw-brand-title">虚数圣杯战争</div>
+          <div class="bw-brand-title">${esc(title)}</div>
           <div class="bw-brand-meta">${esc(subtitle)}</div>
         </div>
       </div>
-      <div class="bw-top-actions">${actions.join('')}</div>
+      <div class="bw-top-actions">
+        ${fight ? '<button type="button" class="bw-btn bw-btn-sm bw-mobile-tool" data-act="war-tab" data-tab="intel">情报</button>' : ''}
+        ${playing ? `<button type="button" class="bw-btn bw-btn-sm bw-mobile-tool" data-act="toggle-mobile-sidebar" aria-controls="bw-status" aria-expanded="${App.mobileSidebarOpen}">${App.mobileSidebarOpen ? '收起' : '状态'}</button>
+          <button type="button" class="bw-btn bw-btn-sm" data-act="life-menu" aria-haspopup="dialog">菜单</button>` : ''}
+        ${st ? '<button type="button" class="bw-btn bw-btn-sm bw-btn-ghost bw-exit" data-act="go-lobby">大厅</button>' : ''}
+        ${IS_TAVERN ? '<button type="button" class="bw-btn bw-btn-sm bw-btn-cyan bw-exit" data-act="close-host">返回赫利俄斯</button>' : ''}
+      </div>
     </header>`;
   }
 
   // ==================== 渲染器：大厅（前世录 / 缘分 / 成就 / 设置） ====================
+  // 城市剪影按地名排布。美术只用本地坐标，不消耗游戏随机数。
+  function pixelCity(city = '', coast = true, mode = '') {
+    const seed = Array.from(city).reduce((n, ch) => n + ch.codePointAt(0), 17);
+    const block = (x, y, w, h) => `M${x} ${y}h${w}v${h}h-${w}z`;
+    const paths = ['', '', '', ''];
+    for (let layer = 0; layer < 2; layer++) {
+      for (let x = 0; x < 320;) {
+        const n = ((x + 17) * 127 + seed + layer * 23) % 113;
+        const w = 5 + n % 9;
+        const y = (layer ? 54 : 46) - n % (layer ? 11 : 15);
+        paths[layer] += block(x, y, w, 61 - y);
+        if (n % 3) paths[layer] += block(x + 2, y - 2, w - 4, 2);
+        if (n % 4 === 1) paths[layer] += block(x + 3, y - 6, 1, 6);
+        for (let j = y + 2; j < 59; j += 3) {
+          for (let i = x + 1; i < x + w - 1; i += 3) {
+            if ((j * 5 + i * 7 + n) % 11 < 4 && layer) paths[2 + (i + j + n) % 2] += block(i, j, 1, 1);
+          }
+        }
+        x += w;
+      }
+    }
+    const water = `<path fill="var(--water)" d="M0 61h320v19H0z"/>
+      <g class="bw-waterlight"><path opacity=".45" fill="var(--horizon)" d="M0 62h320v1H0z M11 66h20v1H11z M94 64h29v1H94z M139 68h44v1h-44z M195 65h17v1h-17z M264 67h36v1h-36z M62 72h44v1H62z M285 74h29v1h-29z"/>
+      <path fill="var(--sun)" d="M239 63h24v1h-24z M242 65h14v1h-14z M236 67h27v1h-27z M244 69h7v1h-7z M247 72h14v1h-14z M231 75h25v1h-25z M257 77h9v1h-9z"/></g>`;
+    return `<svg class="bw-city-art" viewBox="0 0 320 80" shape-rendering="crispEdges" aria-hidden="true" focusable="false">
+      <path fill="var(--horizon)" opacity=".25" d="M0 36h320v8H0z M0 44h320v17H0z"/>
+      <g class="bw-city-sun" fill="var(--sun)">
+        <path d="M244 9h12v2h4v3h3v4h2v12h-2v4h-3v3h-4v2h-12v-2h-4v-3h-3v-4h-2V18h2v-4h3v-3h4z"/>
+        <path fill="var(--horizon)" opacity=".35" d="M241 16h3v4h-3z M244 14h3v2h-3z M253 31h4v3h-4z M258 27h2v2h-2z"/>
+      </g>
+      <path class="bw-cloud" fill="var(--horizon)" opacity=".72" d="M164 27h12v-2h7v-2h18v2h9v1h16v2h-62z M213 31h24v1h-24z M252 21h11v-2h13v-3h15v2h9v2h20v2h-68z M87 30h12v-3h25v2h11v2H87z"/>
+      <path fill="var(--far)" d="${paths[0]}"/>
+      <path fill="var(--near)" d="${paths[1]} M0 59h320v3H0z"/>
+      <path fill="var(--light)" d="${paths[2]}"/>
+      <path class="bw-lamps" fill="var(--sun)" d="${paths[3]}"/>
+      <g fill="var(--ink)">
+        <path d="M265 61V44h4v-3h4v-3h5V27h-2v-2h2v-4h2v-4h2v-6h1V4h1v7h1v6h2v4h2v4h2v2h-2v13h4v-3h2v-4h1v-5h1v5h1v4h2v6h5v3h6v15z"/>
+        <path fill="var(--light)" d="M282 28h3v1h2v4h-2v1h-3v-1h-2v-4h2z M280 39h1v6h-1z M283 39h1v6h-1z M286 39h1v6h-1z M295 40h2v3h-2z M273 49h2v4h-2z M278 49h2v4h-2z M283 49h2v4h-2z"/>
+        <path d="M283 29h1v2h2v1h-3z"/>
+        ${coast ? water : '<path d="M0 61h320v19H0z M0 51h8v-3h12v3h10v3h7v3h13v6H0z M183 60h10v-3h12v-4h8v-1h5v4h13v3h14v5h-62z"/>'}
+        <path d="M0 76h35v-2h28v2h22v2h34v2H0z M276 80v-3h17v-2h27v5z"/>
+      </g>
+      ${cityForeground(mode)}
+    </svg>`;
+  }
+
+  function cityForeground(mode) {
+    if (mode === 'quiet') {
+      const cup = (x, colour) => `<g transform="translate(${x} 49)">
+        <path fill="${colour}" d="M0 0h18v3h5v8h-5v2h-3v3H4v-2H2v-3H0z M18 5v4h3V5z" fill-rule="evenodd"/>
+        <path fill="#763c32" d="M2 1h14v2H2z"/>
+        <path fill="#fff5cf" d="M2 4h2v5H2z M-2 17h24v2H-2z"/>
+        <path class="bw-steam" fill="#fff4d7" d="M7 -3v-5h3v-4h-2v-4h2v3h2v6h-3v4z"/>
+      </g>`;
+      return `<g><path fill="#281631" d="M184 0h4v65h-4z M277 0h5v67h-5z M172 24h148v3H172z M170 63h150v17H170z"/>
+        <path fill="#944946" d="M170 63h150v9H170z"/><path fill="#e08759" d="M170 72h150v2H170z"/>
+        ${cup(221, '#edd5a2')}${cup(252, '#80bccc')}</g>`;
+    }
+    if (mode === 'morning') return `<g>
+      <path fill="#1b3439" d="M296 80V46h-5v-4h-4v-8h4v4h5V20h7v23h6v-9h3v11h-4v4h-5v31z"/>
+      <path fill="#20605a" d="M274 27h5v-9h7v-6h13V9h13v4h8v24h-11v-3h-10v4h-13v-3h-12z"/>
+      <path fill="#4a9862" d="M273 24h4v-7h8v-5h7V8h12v3h9v5h7v8h-9v-3h-11v4h-9v4h-9v-3h-9z"/>
+      <path fill="#b8d567" d="M275 22h5v-5h6v-4h8V8h9v3h-6v4h-8v4h-6v5h-8z M301 17h6v2h-6z"/>
+      <path fill="#1b3849" d="M127 72h193v2H127z M127 77h193v3H127z M198 69h3v11h-3z M236 69h3v11h-3z M274 69h3v11h-3z"/>
+      <path class="bw-leaf" fill="#ffe779" d="M280 36h4v2h-4z M312 33h3v2h-3z M266 44h3v2h-3z"/></g>`;
+    if (mode === 'dusk') return `<g>
+      <path fill="#241839" d="M0 69h320v4H0z M193 71h8v9h-8z M258 71h8v9h-8z M309 71h7v9h-7z"/>
+      <g class="bw-train">
+        <path fill="#361f43" d="M0 68v-8h4v-3h106v2h4v3h3v6z"/>
+        <path fill="#e05d48" d="M0 65h117v2H0z M4 57h105v1H4z"/>
+        <path fill="#ffd997" d="M5 60h101v3H5z M112 64h5v2h-5z"/>
+        <path stroke="#361f43" stroke-width="2" stroke-dasharray="2 4" d="M5 61h101 M5 63h101"/>
+      </g>
+      <path fill="#211733" d="M0 50h320v1H0z M184 45h2v25h-2z M260 45h2v25h-2z M310 45h2v25h-2z"/>
+    </g>`;
+    if (mode === 'night') return `<g fill="#11102d">
+      <path d="M203 0h4v80h-4z M308 0h5v80h-5z M194 0h126v5H194z M203 16h109v2H203z M141 71h179v9H141z"/>
+      <path fill="#6a3747" d="M212 71v-6h26v6z M215 64v-5h21v5z M298 71V58h4v13z M303 71V54h6v17z"/>
+      <path fill="#c78c60" d="M216 60h18v2h-18z M214 66h22v3h-22z M282 68v-9h5v9z M279 69h11v2h-11z"/>
+      <path class="bw-flame" fill="#ffdc79" d="M283 57v-4h1v-3h2v3h1v4z"/>
+    </g>`;
+    return '';
+  }
+
   function renderLobby() {
     const history = App.store.history || [];
     const stats = Core.computeCumulativeStats(history);
@@ -1554,31 +1696,31 @@
 
     // 像素横幅（2026-12-11）：夜空、满月、升起的泡泡、城市剪影；数据牌带图标
     const plates = [['bubble', '已历世数', history.length], ['grail', '夺杯次数', stats.winCount], ['heart', '结缘从者', stats.uniqueServants], ['medal', '泡沫成就', `${unlockedAchCount}/${totalAch}`]];
-    const hero = `<section class="bw-lobby-hero bw-px-hero">
+    const onStart = App.lobbyTab === 'start';
+    const hero = `<section class="bw-lobby-hero bw-px-hero bw-city night${onStart ? ' home' : ''}">
       <span class="bw-px-twinkle" aria-hidden="true"></span>
-      <span class="bw-px-hero-moon" aria-hidden="true">${pxIcon('fullmoon')}</span>
+      ${onStart ? pixelCity() + '<i class="bw-shooting-star" aria-hidden="true"></i>' : '<span class="bw-px-skyline" aria-hidden="true"></span>'}
       ${pxMotes('bubbles')}
       <div class="bw-lobby-hero-grid">
         <div>
           <h1 class="bw-hero-title">虚数圣杯战争</h1>
-          <p class="bw-hero-sub">赫利俄斯的一夜，泡沫里的一生。以异乡人之身降生、成长、唤出英灵，在${warDaysCN()}日圣杯战争与崩解的观测边界里写下自己的终幕。</p>
+          <p class="bw-hero-sub">赫利俄斯的一夜，泡沫里的一生。${onStart ? '' : `在${warDaysCN()}日圣杯战争与崩解的观测边界里写下自己的终幕。`}</p>
         </div>
-        <div class="bw-hero-stats">
+        ${onStart ? '' : `<div class="bw-hero-stats">
           ${plates.map(([ic, lbl, val]) => `<div class="bw-stat-pill"><span class="bw-px-plate-icon" aria-hidden="true">${pxIcon(ic)}</span><span>${lbl}</span><b>${val}</b></div>`).join('')}
-        </div>
+        </div>`}
       </div>
-      <span class="bw-px-skyline" aria-hidden="true"></span>
     </section>`;
 
     const tabIcon = { start: 'bubble', history: 'book', bonds: 'chain', achievements: 'medal', settings: 'gear' };
-    const tabs = `<nav class="bw-tabs" role="tablist" aria-label="大厅视图">
+    const tabs = `<nav class="bw-tabs${onStart ? ' bw-home-nav' : ''}" aria-label="大厅视图">
       ${[
         ['start', '潜航与开局'],
         ['history', `前世录 (${history.length})`],
         ['bonds', '缘分羁绊'],
         ['achievements', `泡沫成就 (${unlockedAchCount}/${totalAch})`],
         ['settings', '设置'],
-      ].map(([id, lbl]) => `<button type="button" role="tab" aria-selected="${App.lobbyTab === id}" class="bw-tab${App.lobbyTab === id ? ' active' : ''}" data-act="lobby-tab" data-tab="${id}">${pxIcon(tabIcon[id])}<span>${esc(lbl)}</span></button>`).join('')}
+      ].filter(([id]) => !onStart || id !== 'start').map(([id, lbl]) => `<button type="button" aria-pressed="${App.lobbyTab === id}" class="bw-tab${App.lobbyTab === id ? ' active' : ''}" data-act="lobby-tab" data-tab="${id}">${pxIcon(tabIcon[id])}<span>${esc(lbl)}</span></button>`).join('')}
     </nav>`;
 
     let body = '';
@@ -1594,7 +1736,7 @@
       body = renderLobbySettingsTab();
     }
 
-    return `${hero}${tabs}${body}`;
+    return onStart ? `<div class="bw-home">${hero}${body}${tabs}</div>` : `${hero}${tabs}${body}`;
   }
 
   function renderLobbyStartTab(active, stats) {
@@ -1620,20 +1762,22 @@
           <button type="button" class="bw-btn bw-btn-danger-ghost" data-act="open-abandon">放弃此世</button>
         </div>
       </div>
-    </section>` : `<section class="bw-card">
-      <h2 class="bw-card-title">虚数观测状态 <small>待机</small></h2>
-      <p class="bw-sub" style="margin:0">当前没有挂起中的泡沫。从右侧设定潜航参数，进入第 ${nextLife} 世的圣杯战争。</p>
-      <div class="bw-divider"></div>
+    </section>` : '';
+    const unlocks = `<details class="bw-home-unlocks">
+      <summary>${!u.canPickGender ? '完成第一世后，可以自选性别' : !u.canPickOriginAndCity ? '完成三世后，可以自选出身与城市' : !u.canToggleStoryline ? '首次夺杯后，可以指定事件线' : '开局选项已全部解锁'}</summary>
       <div class="bw-col">
         <div class="bw-between"><span class="bw-muted bw-px-lockrow${u.canPickGender ? ' open' : ''}">${pxIcon(u.canPickGender ? 'unlock' : 'lock')}自选性别</span><span class="bw-badge ${u.canPickGender ? 'bw-badge-green' : ''}">${u.canPickGender ? '已解锁' : '打完 1 世解锁'}</span></div>
         <div class="bw-between"><span class="bw-muted bw-px-lockrow${u.canPickOriginAndCity ? ' open' : ''}">${pxIcon(u.canPickOriginAndCity ? 'unlock' : 'lock')}自选出身与城市</span><span class="bw-badge ${u.canPickOriginAndCity ? 'bw-badge-green' : ''}">${u.canPickOriginAndCity ? '已解锁' : `打完 3 世解锁（${stats.completedLives}/3）`}</span></div>
         <div class="bw-between"><span class="bw-muted bw-px-lockrow${u.canToggleStoryline ? ' open' : ''}">${pxIcon(u.canToggleStoryline ? 'unlock' : 'lock')}事件线开关</span><span class="bw-badge ${u.canToggleStoryline ? 'bw-badge-green' : ''}">${u.canToggleStoryline ? '已解锁' : '夺杯 1 次解锁'}</span></div>
       </div>
-    </section>`;
+    </details>`;
 
-    const newCard = `<section class="bw-card bw-card-gold">
-      <h2 class="bw-card-title">开启新一世 <small>第 ${nextLife} 世</small></h2>
-      ${active ? '<p class="bw-muted" style="margin:0 0 10px;color:var(--bw-amber)">当前尚有未结束的一世；若要直接重开，请先放弃当前一世。</p>' : ''}
+    const newCard = `<section class="bw-card bw-card-gold bw-depart">
+      <h2 class="bw-card-title">这一世，你会是谁？<small>第 ${nextLife} 世</small></h2>
+      <p class="bw-sub">从童年开始，在异乡长大。直到令咒浮现，与你缔约的英灵将陪你走进${warDaysCN()}日圣杯战争。</p>
+      <button type="button" class="bw-btn bw-btn-gold bw-btn-lg bw-px-ibtn" data-act="start-life">${pxIcon('bubble')}<span>潜入第 ${nextLife} 世</span></button>
+      <details class="bw-draft" ${d.seed || d.name || d.origin || d.gender || d.cityId || !d.allowStorylines || d.forceStoryline ? 'open' : ''}>
+      <summary>${u.canPickGender ? '自定义开局' : '自定义姓名与观测种子'}</summary>
       <div class="bw-form-grid">
         <div class="bw-field">
           <label for="ng-gender">性别 ${u.canPickGender ? '' : '<span class="bw-lock-note">需完成 1 世</span>'}</label>
@@ -1677,12 +1821,10 @@
           <input id="ng-seed" type="text" maxlength="24" placeholder="留空随机，同种子可复现" value="${esc(d.seed)}" data-draft="seed">
         </div>
       </div>
-      <div class="bw-row" style="margin-top:14px">
-        <button type="button" class="bw-btn bw-btn-gold bw-btn-lg bw-px-ibtn" data-act="start-life" ${active ? 'disabled' : ''}>${pxIcon('bubble')}<span>潜入第 ${nextLife} 世</span></button>
-      </div>
+      </details>
     </section>`;
 
-    return `<div class="bw-lobby-grid">${continueCard}${newCard}</div>`;
+    return `<div class="bw-launch">${active ? continueCard : newCard}${unlocks}</div>`;
   }
 
   function renderLobbyHistoryTab(history) {
@@ -1833,17 +1975,7 @@
     const w = st.war;
     const manaMax = Core.getManaMax(st, DATA);
     return `<div class="bw-mobile-hud">
-      <div class="bw-between">
-        <div class="bw-row">
-          <strong>${esc(m.name)}</strong>
-          <span class="bw-badge">${esc(m.origin)}</span>
-          <span class="bw-badge bw-badge-cyan">${esc(routeLabel(m))}</span>
-        </div>
-        <button type="button" class="bw-btn bw-btn-sm bw-btn-ghost" data-act="toggle-mobile-sidebar" aria-expanded="${App.mobileSidebarOpen}">
-          ${App.mobileSidebarOpen ? '收起状态面板 ▴' : '展开状态与从者 ▾'}
-        </button>
-      </div>
-      <div class="bw-row" style="font-size:12px">
+      <div class="bw-row">
         <span class="bw-badge bw-badge-green">健康 ${m.health}/${m.healthMax}</span>
         ${renderConditionBadge(st)}
         ${w ? `<span class="bw-badge bw-badge-cyan">魔力 ${m.mana}/${manaMax}</span>` : ''}
@@ -1877,7 +2009,7 @@
       <div class="bw-between" style="margin-bottom:8px">
         <div>
           <div style="font-family:var(--bw-font-mincho);font-weight:900;font-size:16px">${esc(m.name)}</div>
-          <div class="bw-muted">${esc(m.gender)} · ${m.age}岁 · ${esc(st.city ? st.city.名 : '')}</div>
+          <div class="bw-muted">${esc(m.gender)} · ${sceneTime(st).age}岁 · ${esc(st.city ? st.city.名 : '')}</div>
         </div>
         <div class="bw-row" style="gap:4px">
           <span class="bw-badge">${esc(m.origin)}</span>
@@ -1951,6 +2083,7 @@
           <div class="bw-bar-row">
             <div class="bw-bar-head"><span>信赖度（30 / 60 / 90）</span><span class="bw-num">${trust} / 100</span></div>
             <div class="bw-bar-track bw-trust-ticks"><div class="bw-bar-fill trust" style="width:${clamp(trust, 0, 100)}%"></div></div>
+            ${trust >= 60 && hp > 0 ? '<div class="bw-muted">若圣杯纯净，信赖达到 70 时可祈愿受肉。</div>' : ''}
           </div>
           <div class="bw-row">
             ${w.servantRevivesLeft > 0 ? `<span class="bw-badge bw-badge-green">复活 ×${w.servantRevivesLeft}</span>` : ''}
@@ -2026,7 +2159,7 @@
       </section>`;
     }
 
-    return `<aside class="bw-sidebar${App.mobileSidebarOpen ? '' : ' bw-mobile-collapsed'}" aria-label="御主与从者状态">
+    return `<aside id="bw-status" class="bw-sidebar${App.mobileSidebarOpen ? '' : ' bw-mobile-collapsed'}" aria-label="御主与从者状态">
       ${masterCard}
       ${servantCard}
       ${warExtraCard}
@@ -2035,24 +2168,70 @@
   }
 
   // ==================== 渲染器：投胎揭示 / 成长 / 令咒 / 召唤 ====================
+  // 章首、事件和结果共用同一片天色。翻页和切换面板不会重播入场。
+  function chapterSky(st, { label, note, mode, compact = false }) {
+    const city = st.city || {};
+    const t = sceneTime(st);
+    const key = [st.id, mode, t.day, t.timeOfDay, t.phase, t.stage].join('|');
+    const intro = App.chapterKey !== key;
+    App.chapterKey = key;
+    const dark = ['night', 'red', 'ritual'].includes(mode);
+    const sky = dark ? '<span class="bw-px-twinkle"></span><i class="bw-shooting-star"></i>'
+      : '<span class="bw-flock"><i></i><i></i><i></i></span>';
+    const days = t.day && compact ? `<span class="bw-days" aria-hidden="true">${Array.from({ length: warDays() }, (_, i) =>
+      `<i class="${i + 1 < t.day ? 'past' : i + 1 === t.day ? 'now' : ''}"></i>`).join('')}</span>` : '';
+    const icon = t.timeOfDay === '白天' ? 'sun' : 'moon';
+    return `<div class="bw-city bw-chapter ${mode}${compact ? ' compact' : ''}${intro ? ' intro' : ''}">
+      <div aria-hidden="true" class="bw-panorama">${sky}${pixelCity(city.名, (city.地域 || []).includes('海洋'), compact ? '' : mode)}</div>
+      <div class="bw-chapter-label">
+        <h2 class="bw-px-title-main">${compact ? `<span class="bw-px-celestial ${icon}">${pxIcon(icon, 'f1')}${pxIcon(icon + '2', 'f2')}</span>` : ''}${esc(label)}</h2>
+        <small>${esc(note)}</small>${days}
+      </div>
+    </div>`;
+  }
+
+  function lifeSky(st) {
+    const t = sceneTime(st);
+    if (App.subScreen === 'birth_reveal') {
+      return chapterSky(st, { mode: 'dawn', label: st.city?.名, note: `${st.master.birthYear} 年 · ${st.city?.国家 || ''}` });
+    }
+    if (t.phase === 'summon') {
+      if (st.step === 'summon_ritual' && !App.pendingFeedback) return '';
+      return chapterSky(st, { mode: 'ritual', label: t.source === 'auction' ? '圣遗物拍卖' : '令咒显现', note: `${st.master.warYear} 年冬` });
+    }
+    const mode = { 童年: 'morning', 少年: 'dusk', 青年: 'night' }[t.stage] || 'night';
+    return chapterSky(st, { mode, label: t.stage, note: `${st.city?.名 || ''} · ${st.master.birthYear + t.age} 年` });
+  }
+
+  function warSky(st, night) {
+    const w = st.war;
+    const eve = w.day === warDays() - 1;
+    return chapterSky(st, {
+      compact: true, mode: night ? (eve ? 'red' : 'night') : (eve ? 'dusk' : 'day'),
+      label: night ? `第 ${w.day} 夜 · 夜晚行动` : `第 ${w.day} 天 · 白天行动`,
+      note: eve ? (night ? '终夜将至' : '决战前的最后一个白天') + ' · ' + w.currentLocation : w.currentLocation,
+    });
+  }
+
+
   function renderBirthReveal(st) {
     const m = st.master;
     const city = st.city || {};
     const chList = Object.values(st.characters || {});
     const cap = (DATA.rules && DATA.rules.circuits && DATA.rules.circuits.magicCap && DATA.rules.circuits.magicCap[m.circuit]) || 40;
     return `<section class="bw-card bw-card-gold">
-      <h2 class="bw-card-title">第 ${st.lifeNumber} 世 · 投胎降生 <small>${m.birthYear} 年 → ${m.warYear} 年冬开战（${m.warAge} 岁）</small></h2>
+      <h2 class="bw-card-title">第 ${st.lifeNumber} 世 · 降生 <small>${m.warYear} 年冬开战（${m.warAge} 岁）</small></h2>
       <div class="bw-col" style="gap:14px">
         <div style="padding:14px;border-radius:9px;background:rgba(6,13,30,0.78);border:1px solid var(--bw-border)">
           <div class="bw-between">
-            <strong style="font-family:var(--bw-font-mincho);font-size:18px;color:var(--bw-gold-bright)">${esc(city.名 || '未知城市')} · ${esc(city.国家 || '')}</strong>
+            <strong style="font-family:var(--bw-font-mincho);font-size:18px;color:var(--bw-gold-bright)">${esc(m.name)}</strong>
             <div class="bw-row">${(city.地域 || []).map(r => `<span class="bw-badge bw-badge-cyan">${esc(r)}</span>`).join('')}</div>
           </div>
           <p class="bw-prose" style="margin:8px 0 0;font-size:14px">${rubyHtml(city.简介 || '')}</p>
         </div>
 
         <div class="bw-row">
-          <span class="bw-badge bw-badge-gold">姓名：${esc(m.name)}（${esc(m.gender)}）</span>
+          <span class="bw-badge bw-badge-gold">${esc(m.gender)}</span>
           <span class="bw-badge">出身：${esc(m.origin)}</span>
           <span class="bw-badge bw-badge-cyan">魔术回路：${esc(m.circuit)}（魔术上限 ${cap}）</span>
           ${m.innate && m.innate !== '无' ? `<span class="bw-badge bw-badge-violet">先天异能：${esc(m.innate)}</span>` : '<span class="bw-badge">先天异能：无</span>'}
@@ -2132,6 +2311,13 @@
     return pages;
   }
 
+  // 只给实际抽到的台词配景。原始槽位名仍保留在完整记录内。
+  const MOMENT_LABEL = {
+    '共度·饮食': '同席', '共度·往事': '旧事', '共度·消遣': '闲暇',
+    '信赖·初': '初识', '信赖·深': '交心', '信赖·极': '托付',
+    宿缘现身: '故人重逢', 宿缘退场: '故人离场', 宿缘并肩: '再度并肩', 终夜之前: '终夜之前',
+  };
+
   function renderPendingFeedback() {
     const fb = App.pendingFeedback;
     if (!fb) return '';
@@ -2141,28 +2327,39 @@
     const page = pages[pi];
     const isLast = pi === pages.length - 1;
     // 正文那条（人生事件是结果句）用 fb.result，其余用日志原文；从者的台词左边放表情头像
-    const textOf = l => (l.id && l.id === fb.logId ? fb.result : (l.text || ''));
+    const textOf = l => visibleLogText(l, l.id && l.id === fb.logId ? fb.result : l.text);
     const lines = page.logs.map(l => {
       const face = (l.type === 'servant_diff' || l.emoSlot) && l.no ? renderDiffFace(l) : '';
-      return face
-        ? `<div class="bw-px-msg-line speech">${face}<div>${rubyHtml(textOf(l))}</div></div>`
-        : `<div class="bw-px-msg-line">${rubyHtml(textOf(l))}</div>`;
+      const body = rubyHtml(textOf(l));
+      if (!face) return `<div class="bw-px-msg-line">${body}</div>`;
+      const special = MOMENT_LABEL[l.slot || l.emoSlot];
+      if (!special) return `<div class="bw-px-msg-line speech">${face}<div>${body}</div></div>`;
+      const speaker = servantByNo(l.no) || App.state.servant;
+      return `<div class="bw-px-msg-line speech spotlight">${face}<div><strong>${esc(speaker?.显示名 || speaker?.名)} · ${esc(special)}</strong>${body}</div></div>`;
     }).join('');
     const deepBtns = page.logs.filter(l => l.deep && l.id).map(l => (l.deepUsed
       ? '<span class="bw-badge">本幕已深入</span>'
       : `<button type="button" class="bw-btn bw-btn-cyan bw-px-ibtn" data-act="deep-scene" data-log-id="${esc(l.id)}">${pxIcon('chat')}<span>深入此幕</span></button>`)).join('');
     const label = FEEDBACK_PAGE_LABEL[page.kind] || '';
+    const moment = page.logs.find(l => l.slot?.startsWith('共度·') && MOMENT_LABEL[l.slot]);
+    const vignette = moment ? chapterSky(App.state, {
+      mode: moment.slot === '共度·往事' ? 'dusk' : 'quiet',
+      label: App.state.servant?.显示名 || App.state.servant?.名, note: `第 ${moment.day} 天 · ${MOMENT_LABEL[moment.slot]}`,
+    }) : '';
 
     return `<section class="bw-card bw-card-gold bw-feedback-card">
       <h2 class="bw-card-title">${esc(fb.title)}${pages.length > 1 ? `<small>第 ${pi + 1} / ${pages.length} 条</small>` : ''}</h2>
-      ${fb.choice && pi === 0 ? `<div class="bw-badge bw-badge-cyan" style="margin-bottom:8px">你的抉择：${esc(fb.choice)}</div>` : ''}
+      ${vignette}
+      ${pi === 0 ? turnStrip(fb.turn) : ''}
+      ${fb.choice && pi === 0 ? `<div class="bw-badge bw-badge-cyan bw-choice-note">你的抉择：${esc(fb.choice)}</div>` : ''}
       <div class="bw-px-dialog bw-px-msg">${label ? `<span class="bw-px-msg-tag">${esc(label)}</span>` : ''}${lines}</div>
       ${isLast && fb.deltas && fb.deltas.length ? `<div class="bw-delta-list">${fb.deltas.map(d => `<span class="bw-delta-pill ${d.cls}">${esc(d.text)}</span>`).join('')}</div>` : ''}
       <div class="bw-row bw-px-msg-nav">
         ${isLast
           ? `<button type="button" class="bw-btn bw-btn-gold bw-px-ibtn" data-act="dismiss-feedback">${pxIcon('next')}<span>继续前行</span></button>`
           : `<button type="button" class="bw-btn bw-btn-gold bw-px-ibtn" data-act="feedback-next">${pxIcon('next')}<span>下一条</span></button>
-             <button type="button" class="bw-btn bw-btn-sm bw-btn-ghost" data-act="feedback-last">跳到最后</button>`}
+             ${pi < pages.length - 2 ? '<button type="button" class="bw-btn bw-btn-sm bw-btn-ghost" data-act="feedback-last">跳到最后</button>' : ''}`}
+        ${pi > 0 ? '<button type="button" class="bw-btn bw-btn-sm bw-btn-ghost" data-act="feedback-prev">上一条</button>' : ''}
         ${deepBtns}
         ${pages.length > 1 ? `<span class="bw-px-pager" aria-hidden="true">${pages.map((_, i) => `<i class="${i === pi ? 'on' : (i < pi ? 'read' : '')}"></i>`).join('')}</span>` : ''}
       </div>
@@ -2180,7 +2377,7 @@
 
     let sealHeader = '';
     if (isSeal && st.sealPattern) {
-      sealHeader = `<div style="display:flex;align-items:center;gap:14px;padding:12px;border-radius:9px;background:rgba(92,14,28,0.34);border:1px solid rgba(224,49,75,0.55);margin-bottom:12px">
+      sealHeader = `<div class="bw-oath">
         <div style="flex:0 0 auto">${renderSealPatternEmblem(st.sealPattern)}</div>
         <div>
           <div class="bw-badge bw-badge-seal">令咒显现 · ${esc(st.sealPattern.名)}</div>
@@ -2198,7 +2395,7 @@
         </button>`).join('')
       : `<button type="button" class="bw-btn bw-btn-gold" data-act="pick-option" data-idx="0">继续</button>`;
 
-    return `<section class="bw-card ${isSeal ? 'bw-card-seal' : 'bw-card-gold'}">
+    return `<section class="bw-card bw-event-page ${isSeal ? 'bw-card-seal' : 'bw-card-gold'}${ev.isMilestone ? ' milestone' : ''}">
       <h2 class="bw-card-title">
         <span>${ev.isMilestone ? `<span class="bw-badge bw-badge-gold" style="margin-right:6px">路线里程碑 · ${esc(ev.milestoneRoute || '')}</span>` : ''}${rubyHtml(ev.title || (isSeal ? '令咒显现' : '人生转折'))}</span>
         <small>${esc(metaTag)}</small>
@@ -2235,14 +2432,14 @@
     const relics = st.relics || [];
     const ritualOpts = ev.options || [];
 
-    return `<section class="bw-card ${st.isFullMoon ? 'bw-card-violet' : 'bw-card-gold'}">
+    return `<section class="bw-card bw-ritual ${st.isFullMoon ? 'bw-card-violet' : 'bw-card-gold'}">
       <h2 class="bw-card-title">
         <span>英灵召唤仪式</span>
         <small>${st.master.warYear} 年冬${st.isFullMoon ? ' · 满月之夜' : ''}</small>
       </h2>
       ${st.isFullMoon ? '<div class="bw-badge bw-badge-violet" style="margin-bottom:10px">满月高悬：今夜魔力潮汐异常活跃</div>' : ''}
       <div class="bw-prose">${rubyHtml(ev.body || '')}</div>
-      ${ev.chant ? `<blockquote class="bw-chant">${rubyHtml(ev.chant)}</blockquote>` : ''}
+      ${ev.chant ? `<blockquote class="bw-chant"><div class="bw-rite-ring" aria-hidden="true">${summonCircleSvg()}</div><span>${rubyHtml(ev.chant)}</span></blockquote>` : ''}
 
       ${ritualOpts.length ? `<div style="margin-top:12px">
         <div class="bw-muted" style="margin-bottom:6px">仪式姿态（微调召唤相性）</div>
@@ -2346,25 +2543,25 @@
 
   // ==================== 渲染器：圣杯战争主控台 ====================
   function renderWarMain(st) {
-    const w = st.war;
-    const aliveEnemies = (w.enemies || []).filter(e => e.alive);
+    const w = sceneTime(st);
+    const aliveEnemies = (st.war.enemies || []).filter(e => e.alive);
     // 导出的接口参数顺序是 (天数, DATA)，和引擎内部的 getWarSegment(DATA, 天数) 相反
     const seg = Core.getWarSegment(w.day, DATA);
 
     // 战争期子视图导航
-    const tabs = `<div class="bw-between" style="background:var(--bw-panel);border:1px solid var(--bw-border);border-radius:10px;padding:8px 12px">
+    const tabs = `<div class="bw-between bw-war-tabs">
       <div class="bw-row">
         <span class="bw-badge bw-badge-gold">第 ${w.day} / ${warDays()} 天 · ${esc(seg)} · ${esc(w.timeOfDay)}</span>
         <span class="bw-badge">存活 ${1 + aliveEnemies.length} / 7 组</span>
-        ${w.allyId ? `<span class="bw-badge bw-badge-green">已结盟</span>` : ''}
+        ${st.war.allyId ? `<span class="bw-badge bw-badge-green">已结盟</span>` : ''}
       </div>
       <div class="bw-row" role="tablist">
         ${[
-          ['action', st.step === 'combat' ? '交锋战场' : '当前行动'],
+          ['action', App.pendingFeedback ? '行动结果' : st.step === 'combat' ? '交锋战场' : '当前行动'],
           ['intel', `敌方情报 (${aliveEnemies.length}/6)`],
           ['log', `观测日志 (${st.logs.length})`],
           ['chars', '此世人物'],
-        ].map(([id, lbl]) => `<button type="button" role="tab" aria-selected="${App.warViewTab === id}" class="bw-btn bw-btn-sm ${App.warViewTab === id ? 'bw-btn-gold' : 'bw-btn-ghost'}" data-act="war-tab" data-tab="${id}">${esc(lbl)}</button>`).join('')}
+        ].map(([id, lbl]) => `<button type="button" role="tab" aria-selected="${App.warViewTab === id}" class="bw-btn bw-btn-sm ${App.warViewTab === id ? 'bw-btn-gold' : 'bw-btn-ghost'}" data-act="war-tab" data-tab="${id}"><span class="bw-wide-label">${esc(lbl)}</span><span class="bw-narrow-label">${id === 'action' ? lbl : {intel:'情报',log:'日志',chars:'人物'}[id]}</span></button>`).join('')}
       </div>
     </div>`;
 
@@ -2384,7 +2581,10 @@
       } else if (st.step === 'combat') {
         panel = renderCombatArena(st);
       } else if (st.step === 'war_event') {
-        panel = renderEventCard(st);
+        const finalSky = w.day === warDays() ? chapterSky(st, {
+          mode: 'red', label: '终夜', note: st.war.currentLocation,
+        }) : '';
+        panel = finalSky + renderEventCard(st);
       } else if (st.step === 'servant_fallen') {
         panel = renderServantFallen(st);
       } else if (st.step === 'war_prep') {
@@ -2394,8 +2594,8 @@
       } else if (st.step === 'war_night') {
         panel = renderWarNightPanel(st);
       }
-      // 主视图底部附带最近 5 条关键日志流（方便边操作边看通告/传闻/差分并随时点深入）
-      if (st.step !== 'combat') {
+      // 分页期间不要把后面几页的内容提前铺到下面。
+      if (!['combat', 'servant_fallen'].includes(st.step) && !App.pendingFeedback) {
         panel += renderRecentFeed(st, 6);
       }
     }
@@ -2423,7 +2623,7 @@
             const p = Core.playerAssassinChance(st, e, DATA);
             tags.push(p >= 0.45 ? '可暗杀·把握大' : p < 0.25 ? '可暗杀·把握小' : '可暗杀');
           }
-          return `<option value="${esc(e.id)}" ${App.selectedTargetId === e.id ? 'selected' : ''}>${esc(disp.servantName)} · ${esc(disp.masterLabel)}（情报 Lv.${disp.intelLv}${tags.length ? ' · ' + tags.join('/') : ''}）</option>`;
+          return `<option value="${esc(e.id)}" ${App.selectedTargetId === e.id ? 'selected' : ''}>${enemyCode(e)} · ${disp.showClass ? esc(disp.servantName) + ' · ' : ''}${esc(disp.masterLabel)}（情报 Lv.${disp.intelLv}${tags.length ? ' · ' + tags.join('/') : ''}）</option>`;
         }).join('')}
       </select>
     </div>`;
@@ -2539,20 +2739,22 @@
 
     const dayTile = ({ act, spend }) => {
       const meta = DAY_ACTION_META[act] || {};
+      const bond = act === '共度时光' && st.servant;
       const showSpend = App.spendToday && spend;
       const spendBadge = showSpend ? (spend.ok ? `<span class="bw-badge bw-badge-gold">资财 −${spend.cost}</span>` : '<span class="bw-badge">钱不够</span>') : '';
       const desc = showSpend && spend.ok ? (DAY_SPEND_DESC[act] || meta.desc || '') : (meta.desc || '');
-      return `<button type="button" class="bw-action-btn" data-act="${meta.isShop ? 'open-shop' : 'day-action'}" data-action="${esc(act)}">
-        <span class="bw-px-tile-icon">${pxIcon(ACTION_ICON[act] || 'orb')}</span>
+      return `<button type="button" class="bw-action-btn${bond ? ' bw-bond-invite' : ''}" data-act="${meta.isShop ? 'open-shop' : 'day-action'}" data-action="${esc(act)}">
+        ${bond ? renderServantAvatar(bond, {size:'sm'}) : `<span class="bw-px-tile-icon">${pxIcon(ACTION_ICON[act] || 'orb')}</span>`}
         <span class="bw-px-tile-body">
           <span class="bw-action-name"><span>${esc(act)}</span>${spendBadge}</span>
-          <span class="bw-action-desc">${esc(desc)}</span>
+          <span class="bw-action-desc">${bond ? `和${esc(bond.显示名 || bond.名)}相处，加深信赖` : esc(desc)}</span>
         </span>
+        ${bond ? `<span class="bw-bond-readout">${pxIcon('heart')} ${st.war.trust}</span>` : ''}
       </button>`;
     };
 
     return `<section class="bw-card bw-card-gold bw-px-daypanel">
-      <h2 class="bw-card-title"><span class="bw-px-title-main"><span class="bw-px-celestial sun">${pxIcon('sun', 'f1')}${pxIcon('sun2', 'f2')}</span>第 ${st.war.day} 天 · 白天行动</span> <small>地点：${esc(st.war.currentLocation)}</small></h2>
+      ${warSky(st, false)}
       ${pickerLabel ? renderTargetPicker(st, pickerLabel) : ''}
       ${canSpend ? `<label class="bw-switch" style="margin-top:8px">
         <input type="checkbox" data-act="toggle-spend" ${App.spendToday ? 'checked' : ''}>
@@ -2587,7 +2789,7 @@
     };
 
     return `<section class="bw-card bw-card-gold bw-px-nightpanel">
-      <h2 class="bw-card-title"><span class="bw-px-title-main"><span class="bw-px-celestial moon">${pxIcon('moon', 'f1')}${pxIcon('moon2', 'f2')}</span>第 ${w.day} 夜 · 夜晚行动</span> <small>夜战决定生死与淘汰</small></h2>
+      ${warSky(st, true)}
       ${w.moonRule ? `<div class="bw-badge bw-badge-violet" style="margin-bottom:8px;white-space:normal">今晚月下频道特别规则：${esc(w.moonRule)}</div>` : ''}
       ${pickerLabel ? renderTargetPicker(st, pickerLabel) : ''}
       ${hasCloak ? `<label class="bw-switch" style="margin-top:8px">
@@ -2638,8 +2840,10 @@
     const recent = st.logs.slice(-3);
     return `<section class="bw-card bw-card-seal">
       <h2 class="bw-card-title">从者先行退场 <small>第 ${st.war.day} 天</small></h2>
+      ${st.servant ? `<div class="bw-farewell">${pxMotes('end')}${renderServantAvatar(st.servant, { size: 'lg' })}
+        <strong>${esc(st.servant.显示名 || st.servant.名)}</strong><span>${esc(st.servant.职阶)} · 信赖 ${st.war.trust}</span></div>` : ''}
       <div class="bw-col">
-        ${recent.map(l => `<div class="bw-log-item type-${esc(l.type)}"><div class="bw-log-text">${rubyHtml(l.text)}</div></div>`).join('')}
+        ${recent.map(renderLogItem).join('')}
       </div>
       <p class="bw-sub" style="margin:12px 0">你的从者已化作灵子消散，而你仍保有性命。在这场尚未落幕的圣杯战争里，你只能退居场外。</p>
       <button type="button" class="bw-btn bw-btn-gold bw-btn-lg" data-act="servant-fallen-bystander">以旁观者身份等到战争结束</button>
@@ -2647,6 +2851,19 @@
   }
 
   // ==================== 渲染器：交锋与宝具激突面板 ====================
+  function turnStrip(turn) {
+    if (!turn) return '';
+    const intro = turn.intro;
+    turn.intro = false;
+    const title = turn.title || (turn.switched ? '下一组入场' : '上回合');
+    const burst = turn.title && intro ? `<div class="bw-vow-burst${turn.seal ? ' seal' : ''}" aria-hidden="true">
+      ${turn.seal ? renderSealPatternEmblem(App.state.sealPattern) : summonCircleSvg()}
+      <span>${rubyHtml(title)}</span></div>` : '';
+    return `${burst}<div class="bw-turn-strip${intro ? ' intro' : ''}${turn.title ? ' special' : ''}${turn.seal ? ' seal' : ''}" role="status">
+      <strong>${pxIcon(turn.seal ? 'seal' : turn.title ? 'burst' : 'swords')}${rubyHtml(title)}</strong>
+      <span>${esc(turn.changes.join('　') || '双方体力未变')}</span></div>`;
+  }
+
   function renderCombatArena(st) {
     const c = st.combat;
     const w = st.war;
@@ -2721,7 +2938,7 @@
     const combatLogs = st.logs.slice(-8).reverse();
 
     // 受击演出：和上一次画面比，哪一方体力掉了就给它播一次像素火花与震动；同一画面重画（开抽屉等）不重播。只看界面，不进存档
-    const hitKey = `${w.day}|${c.enemyId || 'boss'}|${c.isFinalNight ? 'f' : 'n'}`;
+    const hitKey = `${st.id}|${w.day}|${c.enemyId || 'boss'}|${c.isFinalNight ? 'f' : 'n'}`;
     const eHpNow = enemy ? enemy.servantHp : 0;
     const prevHit = App.combatHitMemo && App.combatHitMemo.key === hitKey ? App.combatHitMemo : null;
     const pHit = !!prevHit && w.servantHp < prevHit.p;
@@ -2732,21 +2949,23 @@
     return `<section class="bw-card bw-card-seal bw-combat-arena">
       <div class="bw-between">
         <h2 class="bw-card-title" style="margin:0;border:0;padding:0">
-          ${c.isFinalNight ? `终夜决战 · 第 ${c.round} 回合` : `夜战交锋 · 第 ${c.round} / ${c.maxRounds} 回合`}
+          ${c.isFinalNight ? `终夜决战 · 第 ${c.round} 回合` : `交锋 · ${c.round} / ${c.maxRounds} 回合`}
         </h2>
-        <span class="bw-badge bw-badge-amber">战场：${esc(c.location)}（${esc(c.locationType)}）</span>
+        <span class="bw-badge bw-badge-amber">${esc(c.location)} · ${esc(c.locationType)}</span>
       </div>
       ${activeFields.length ? `<div class="bw-row">${activeFields.join('')}</div>` : ''}
 
-      <div class="bw-px-stage${c.isFinalNight ? ' final' : ''}">
+      <div class="bw-px-stage${c.isFinalNight ? ' final' : ''}${!prevHit ? ' intro' : ''}">
       <span class="bw-px-twinkle" aria-hidden="true"></span><span class="bw-px-moon" aria-hidden="true">${pxIcon('moon')}</span>
+      ${turnStrip(App.turnReport)}
+      ${clash ? '<i class="bw-impact" aria-hidden="true"></i>' : ''}
       <div class="bw-versus-grid">
         <div class="bw-fighter-box player${pHit ? ' hit' : ''}">
           <div class="bw-svt-head">
             ${renderServantAvatar(svt, { size: 'sm' })}
             <div class="bw-svt-info">
               <div class="bw-svt-name">${esc(svt.名)}</div>
-              <div class="bw-muted">${esc(svt.职阶)} · 强度 ${esc(svt.强度)} · 御主 ${esc(m.name)}</div>
+              <div class="bw-muted">${esc(svt.职阶)} · 强度 ${esc(svt.强度)}<span class="bw-wide-label"> · 御主 ${esc(m.name)}</span></div>
             </div>
           </div>
           <div class="bw-bar-row">
@@ -2767,7 +2986,7 @@
             ${enemy ? renderServantAvatar(enemy.servant, { size: 'sm', hidden: !eDisp.showPortrait, showClass: eDisp.showClass }) : ''}
             <div class="bw-svt-info">
               <div class="bw-svt-name">${esc(eDisp.servantName)}</div>
-              <div class="bw-muted">${eDisp.showClass ? `${esc(eDisp.servantClass)} · ` : ''}御主：${esc(eDisp.masterLabel)} · 情报 Lv.${eDisp.intelLv}</div>
+              <div class="bw-muted">${eDisp.showFull ? `${esc(eDisp.servantClass)} · ` : ''}${esc(eDisp.masterLabel)} · 情报 Lv.${eDisp.intelLv}</div>
             </div>
           </div>
           <div class="bw-bar-row">
@@ -2775,13 +2994,15 @@
             <div class="bw-bar-track"><div class="bw-bar-fill hp low" style="width:${enemy ? clamp(Math.round((enemy.servantHp / (c.isBoss ? 140 : 100)) * 100), 0, 100) : 0}%"></div></div>
           </div>
           ${eDisp.showFull && enemy && (enemy.servant.弱点 || []).length
-            ? `<div class="bw-muted">已看破弱点：${enemy.servant.弱点.map(wk => `<span class="bw-badge bw-badge-gold">${esc(wk.键)}${wk.参数 ? `·${esc(wk.参数)}` : ''}</span>`).join(' ')}</div>`
-            : `<div class="bw-muted">${eDisp.showFull ? '真名已看破（战术读解加成生效）' : '提高情报等级可看破职阶、机制与弱点'}</div>`}
+            ? `<details class="bw-weakness" ${window.matchMedia('(min-width: 960px)').matches ? 'open' : ''}><summary>看破弱点 · ${enemy.servant.弱点.map(wk => esc(wk.键)).join('、')}</summary>
+                ${enemy.servant.弱点.map(wk => `<div>${esc(wk.键)}${wk.参数 ? ` · ${esc(wk.参数)}` : ''}</div>`).join('')}
+              </details>`
+            : `<div class="bw-muted">${eDisp.showFull ? '真名已看破（战术读解加成生效）' : eDisp.showClass ? '已识别职阶 · 真名与弱点待查' : '提高情报等级可看破职阶、机制与弱点'}</div>`}
         </div>
       </div>
       </div>
 
-      ${combatItems.length || hasTransform ? `<div class="bw-row bw-px-tray" style="padding:8px 10px;border-radius:8px;background:rgba(6,13,30,0.72);border:1px solid var(--bw-border)">
+      ${combatItems.length || hasTransform ? `<div class="bw-row bw-px-tray">
         ${combatItems.length ? `<div class="bw-row" style="flex:1">
           <span class="bw-muted">随手附带道具：</span>
           <select data-act="pick-combat-item" style="background:#081228;border:1px solid var(--bw-border);border-radius:6px;padding:4px 8px">
@@ -2835,7 +3056,7 @@
           ${renderServantAvatar(e.servant, { size: 'sm', hidden: !disp.showPortrait, showClass: disp.showClass })}
           <div class="bw-svt-info">
             <div class="bw-between">
-              <div class="bw-svt-name">${esc(disp.servantName)}</div>
+              <div class="bw-svt-name">${disp.showClass ? enemyCode(e) + ' · ' : ''}${esc(disp.servantName)}</div>
               <span class="bw-badge ${e.alive ? (isAlly ? 'bw-badge-green' : 'bw-badge-amber') : ''}">${e.alive ? (isAlly ? '盟友' : '存活') : '已退场'}</span>
             </div>
             <div class="bw-muted">御主：${esc(disp.masterLabel)}${e.fromCharRole && e.fromCharRole !== '无' && disp.intelLv >= 1 ? `（此世${esc(e.fromCharRole)}）` : ''}</div>
@@ -2915,7 +3136,7 @@
           ? '<span class="bw-badge">已深入</span>'
           : `<button type="button" class="bw-btn bw-btn-sm bw-btn-cyan" data-act="deep-scene" data-log-id="${esc(l.id)}">深入此幕</button>`) : ''}
       </div>
-      <div class="bw-log-text">${rubyHtml(l.text)}</div>`;
+      <div class="bw-log-text">${rubyHtml(visibleLogText(l))}</div>`;
     return face
       ? `<div class="bw-log-item has-face type-${esc(l.type || 'misc')}">${face}<div class="bw-log-body">${body}</div></div>`
       : `<div class="bw-log-item type-${esc(l.type || 'misc')}">${body}</div>`;
@@ -3005,6 +3226,7 @@
 
     return `<section class="bw-card ${isCorrupted ? 'bw-card-seal' : 'bw-card-gold'}">
       <h2 class="bw-card-title">终局抉择 · 圣杯降临 <small>${isCorrupted ? '圣杯已被黑泥污染' : '圣杯纯净'}</small></h2>
+      ${App.turnReport ? `<div class="bw-coda">${turnStrip(App.turnReport)}</div>` : ''}
       <div class="bw-px-endstage compact tone-${isCorrupted ? 'seal' : 'gold'}">
         <span class="bw-px-twinkle" aria-hidden="true"></span>
         ${pxMotes('end')}
@@ -3052,6 +3274,29 @@
     </section>`;
   }
 
+  // 从这一次实际发生的事情中选片段，不另写结局，不额外调用酒馆。
+  function renderLifeMemories(st) {
+    const moments = st.logs.filter(l => l.type === 'life_event' && l.title && l.age != null);
+    const childhood = moments.find(l => l.age <= 12);
+    const turning = moments.find(l => l.age > 12 && l.deep) || moments.find(l => l.age > 12);
+    const lastVoice = st.logs.slice().reverse().find(l => l.type === 'servant_diff' && /^(共度·|信赖·|终夜之前|宿缘)/.test(l.slot))
+      || st.logs.find(l => l.type === 'summon' && l.deep);
+    const picks = [childhood, turning, lastVoice].filter(Boolean);
+    if (!picks.length) return '';
+    return `<section class="bw-rewind">
+      <h2 class="bw-px-section-head">此世回望</h2>
+      <div class="bw-reel">${picks.map((l, i) => {
+        const voice = l === lastVoice;
+        const when = voice ? `第 ${l.day || 1} 天` : `${l.age} 岁`;
+        const title = voice ? (st.servant?.显示名 || st.servant?.名 || '从者') : l.title;
+        return `<details style="--i:${i}">
+          <summary>${pxIcon(voice ? 'heart' : i ? 'book' : 'star')}<span>${esc(when)}</span> ${rubyHtml(title)}</summary>
+          <div>${rubyHtml(voice ? l.text : [l.choice, l.result].filter(Boolean).join('　') || l.body)}</div>
+        </details>`;
+      }).join('')}</div>
+    </section>`;
+  }
+
   function renderEndedScreen(st) {
     const end = st.ending || { type: '中断', epitaph: '' };
     const endLog = st.logs.slice().reverse().find(l => l.type === 'ending');
@@ -3065,6 +3310,7 @@
     return `<div class="bw-col bw-px-ending${intro ? ' intro' : ''}" style="gap:14px">
       <div class="bw-px-endstage tone-${tone}">
         <span class="bw-px-twinkle" aria-hidden="true"></span>
+        <div class="bw-last-city" aria-hidden="true">${pixelCity(st.city?.名, false)}</div>
         ${tone === 'grey' ? '' : pxMotes('end')}
         <div class="bw-px-end-art" aria-hidden="true">${endArt(art)}</div>
         <div class="bw-px-end-title">
@@ -3075,6 +3321,7 @@
       </div>
 
       <section class="bw-card ${end.isWin ? 'bw-card-gold' : (isAbandoned ? '' : 'bw-card-seal')}">
+        ${App.turnReport ? `<div class="bw-coda">${turnStrip(App.turnReport)}</div>` : ''}
         ${endLog && endLog.deep && !endLog.deepUsed ? `<div class="bw-row" style="justify-content:flex-end;margin-bottom:8px"><button type="button" class="bw-btn bw-btn-sm bw-btn-cyan bw-px-ibtn" data-act="deep-scene" data-log-id="${esc(endLog.id)}">${pxIcon('chat')}<span>深入终幕</span></button></div>` : ''}
 
         ${end.text ? `<div class="bw-prose">${rubyHtml(end.text)}</div>` : '<p class="bw-muted">这一世在抵达终点之前便已中断，泡沫提前散去，不计入奖励与前世之缘。</p>'}
@@ -3090,6 +3337,7 @@
         </div>` : ''}
       </section>
 
+      ${isAbandoned ? '' : renderLifeMemories(st)}
       <div class="bw-px-tomb-wrap">
         <section class="bw-epitaph-card bw-px-tomb">
           <div class="bw-px-tomb-plate">观测墓志铭 · 第 ${st.lifeNumber} 世</div>
@@ -3167,10 +3415,12 @@
       mainHtml = `<section class="bw-card"><p class="bw-muted">未知阶段：${esc(st.step)}</p></section>`;
     }
 
-    return `${renderMobileHud(st)}
+    const fight = st.step === 'combat' && !App.pendingFeedback && App.warViewTab === 'action';
+    const sky = !st.war ? lifeSky(st) : '';
+    return `${fight || App.subScreen ? '' : renderMobileHud(st)}
       <div class="bw-shell">
         ${renderSidebar(st)}
-        <main class="bw-main">${mainHtml}</main>
+        <main class="bw-main${fight ? ' bw-fighting' : ''}">${sky}${mainHtml}</main>
       </div>`;
   }
 
@@ -3215,7 +3465,17 @@
     }
 
     let content = '';
-    if (m.type === 'abandon_confirm') {
+    if (m.type === 'life_menu') {
+      const war = App.state?.phase === 'war' && !App.subScreen;
+      content = `<h3 class="bw-card-title">此世菜单</h3>
+        <button type="button" class="bw-btn bw-btn-gold" data-act="close-modal">继续此世</button>
+        <label class="bw-switch"><input type="checkbox" data-act="set-motion" ${App.settings.reduceMotion ? 'checked' : ''}>减弱界面过渡动效</label>
+        ${war ? `<div class="bw-menu-grid">${[['action', '返回行动'], ['intel', '敌方情报'], ['log', '观测日志'], ['chars', '此世人物']].map(([id, name]) =>
+          `<button type="button" class="bw-btn" data-act="war-tab" data-tab="${id}">${name}</button>`).join('')}</div>` : ''}
+        <button type="button" class="bw-btn" data-act="go-lobby">保存并返回大厅</button>
+        ${IS_TAVERN ? '<button type="button" class="bw-btn bw-btn-cyan" data-act="close-host">返回赫利俄斯</button>' : ''}
+        <button type="button" class="bw-btn bw-btn-danger-ghost" data-act="open-abandon">放弃此世</button>`;
+    } else if (m.type === 'abandon_confirm') {
       content = `<h3 class="bw-card-title" style="margin:0">确认放弃当前一世？</h3>
         <p class="bw-sub" style="margin:0">放弃后本世将以「中断」记入前世录（世数照常增加），不会获得每日首局圣晶石或泡沫成就，本世从者也不会进入灵基召唤池或增加前世之缘。</p>
         <div class="bw-row" style="justify-content:flex-end">
@@ -3275,28 +3535,39 @@
       appEl.innerHTML = `<div class="bw-boot"><div class="bw-boot-title">数据未就绪</div><div class="bw-boot-sub">未检测到 BUBBLE_DATA 或 BubbleCore，请确认 data.js 与 core.js 已正确加载（网络不稳时可关闭后重试）。</div>${IS_TAVERN ? '<button type="button" class="bw-btn bw-btn-gold" data-act="close-host" style="margin-top:14px">关闭并返回酒馆</button>' : ''}</div>`;
       return;
     }
-    const content = App.screen === 'play' ? renderPlayScreen() : renderLobby();
+    const st = App.screen === 'play' ? App.state : null;
+    const fb = App.pendingFeedback;
+    if (st && !fb) App.feedbackTime = sceneTime(st);
+    const key = !st ? 'lobby-' + App.lobbyTab : [st.id, App.subScreen, App.warViewTab,
+      st.step, st.logs.length, fb ? 'fb' + fb.page : 'play'].join('|');
+    const changed = key !== App.viewKey;
+    App.viewKey = key;
+    if (changed) App.mobileSidebarOpen = false;
+    const sideScroll = appEl.querySelector('.bw-sidebar')?.scrollTop || 0;
+    const content = st ? renderPlayScreen() : renderLobby();
     appEl.innerHTML = `${renderTopbar()}${content}`;
+    if (changed) appEl.querySelector('.bw-main')?.classList.add('bw-enter');
+    const sidebar = appEl.querySelector('.bw-sidebar');
+    if (sidebar && !changed) sidebar.scrollTop = sideScroll;
     renderModal();
     hydrateFaces();
-    // 结果卡刚弹出时滚到眼前；收起结果卡以后把下一步的主面板滚到眼前（点的按钮在长页面下方时，重画后结果卡常在视野外）
-    const fb = App.pendingFeedback;
-    if (fb && fb.scroll) {
+    // 切场不继承上一个长页面的阅读位置。购物、挑选仪式姿态、展开详情留在原处。
+    if (changed) window.scrollTo(0, 0);
+    if (fb && (fb.scroll || changed) && App.warViewTab === 'action') {
       fb.scroll = false;
       scrollIntoViewIfNeeded(appEl.querySelector('.bw-feedback-card'));
-    } else if (App.scrollToMain) {
-      App.scrollToMain = false;
-      scrollIntoViewIfNeeded(appEl.querySelector('.bw-main'));
+    } else if (App.combatDrawer || App.selectedShopItem === '__open__') {
+      scrollIntoViewIfNeeded(appEl.querySelector('.bw-main .bw-subdrawer'));
     }
   }
 
-  // 把某块滚到顶栏下面；它已经在视野上半部分时不动，免得打断阅读
+  // 短屏只在完整内容放不下时对准结果或展开项。
   function scrollIntoViewIfNeeded(el) {
     if (!el || typeof window === 'undefined') return;
     const bar = document.querySelector('.bw-topbar');
     const offset = (bar ? bar.getBoundingClientRect().height : 0) + 8;
-    const top = el.getBoundingClientRect().top;
-    if (top >= offset && top <= window.innerHeight * 0.5) return;
+    const { top, bottom } = el.getBoundingClientRect();
+    if (top >= offset && bottom <= window.innerHeight) return;
     window.scrollTo(0, Math.max(0, window.scrollY + top - offset));
   }
 
@@ -3327,6 +3598,8 @@
       return;
     }
     if (act === 'close-modal') { App.modal = null; renderModal(); return; }
+    if (act === 'life-menu') { App.modal = { type: 'life_menu' }; renderModal(); return; }
+    if (App.modal?.type === 'life_menu' && btn.tagName === 'BUTTON') { App.modal = null; renderModal(); }
     if (act === 'copy-text') { copyTextFromId(btn.dataset.target); return; }
 
     if (act === 'lobby-tab') {
@@ -3336,6 +3609,7 @@
     }
     if (act === 'go-lobby') {
       syncActiveSave(false);
+      App.turnReport = null;
       App.screen = 'lobby';
       App.lobbyTab = 'start';
       updateCollapseVisual();
@@ -3354,7 +3628,12 @@
 
     if (act === 'finish-birth') { App.subScreen = null; render(); return; }
     if (act === 'finish-summon-reveal') { App.subScreen = null; render(); return; }
-    if (act === 'toggle-mobile-sidebar') { App.mobileSidebarOpen = !App.mobileSidebarOpen; render(); return; }
+    if (act === 'toggle-mobile-sidebar') {
+      App.mobileSidebarOpen = !App.mobileSidebarOpen;
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
 
     if (act === 'toggle-policy') {
       const p = btn.dataset.policy;
@@ -3367,10 +3646,16 @@
     }
     if (act === 'confirm-policies') { confirmPolicies(); return; }
     if (act === 'pick-option') { pickEventOption(Number(btn.dataset.idx || 0)); return; }
-    if (act === 'dismiss-feedback') { App.pendingFeedback = null; App.scrollToMain = true; render(); return; }
+    if (act === 'dismiss-feedback') { App.pendingFeedback = null; render(); return; }
     // 结果卡翻页：翻完把焦点放回下一个翻页键（键盘连按 Enter 就能一路看下去）
+    if (act === 'feedback-prev' && App.pendingFeedback) {
+      App.pendingFeedback.page = Math.max(0, App.pendingFeedback.page - 1);
+      render();
+      return;
+    }
     if (act === 'feedback-next' || act === 'feedback-last') {
-      if (App.pendingFeedback) App.pendingFeedback.page = act === 'feedback-last' ? 9999 : (App.pendingFeedback.page || 0) + 1;
+      if (App.pendingFeedback) App.pendingFeedback.page = act === 'feedback-last'
+        ? feedbackPages(App.pendingFeedback).length - 1 : (App.pendingFeedback.page || 0) + 1;
       render();
       const nav = document.querySelector('.bw-feedback-card [data-act="feedback-next"], .bw-feedback-card [data-act="dismiss-feedback"]');
       if (nav) { try { nav.focus({ preventScroll: true }); } catch (_) { nav.focus(); } }
@@ -3381,7 +3666,7 @@
     if (act === 'pick-relic') { App.selectedRelicId = btn.dataset.relicId || ''; render(); return; }
     if (act === 'do-summon') { executeSummon(); return; }
 
-    if (act === 'war-tab') { App.warViewTab = btn.dataset.tab || 'action'; render(); return; }
+    if (act === 'war-tab') { App.warViewTab = btn.dataset.tab || 'action'; App.mobileSidebarOpen = false; render(); return; }
     if (act === 'prep-base' || act === 'prep-gear' || act === 'prep-item') {
       const c = App.prepChoice = App.prepChoice || {};
       if (act === 'prep-base') c.base = btn.dataset.kind;
@@ -3392,7 +3677,7 @@
     }
     if (act === 'prep-confirm') { confirmWarPrep(); return; }
     if (act === 'open-shop') { App.selectedShopItem = '__open__'; render(); return; }
-    if (act === 'close-shop') { App.selectedShopItem = ''; render(); return; }
+    if (act === 'close-shop') { App.selectedShopItem = ''; render(); scrollIntoViewIfNeeded(document.querySelector('[data-act="open-shop"]')); return; }
     if (act === 'buy-item') { App.selectedShopItem = btn.dataset.itemId || ''; runDayAction('准备'); return; }
     if (act === 'day-action') { runDayAction(btn.dataset.action); return; }
     if (act === 'night-action') { runNightAction(btn.dataset.action); return; }
@@ -3410,6 +3695,7 @@
       const dr = btn.dataset.drawer || '';
       App.combatDrawer = App.combatDrawer === dr ? null : (dr || null);
       render();
+      if (!App.combatDrawer) scrollIntoViewIfNeeded(document.querySelector('.bw-px-console'));
       return;
     }
     if (act === 'combat-stance') { runCombatStance({ stance: btn.dataset.stance }); return; }
